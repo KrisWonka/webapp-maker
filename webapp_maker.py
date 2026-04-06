@@ -22,57 +22,128 @@ SWIFT_SOURCE = r'''
 import Cocoa
 import WebKit
 
-class WebDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
-    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
-                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            NSWorkspace.shared.open(url)
+let chromeUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+struct Popup {
+    let window: NSWindow
+    let webView: WKWebView
+    let delegate: PopupDelegate
+}
+
+var activePopups: [Popup] = []
+
+enum JSDialogs {
+    static func alert(_ msg: String) {
+        let a = NSAlert(); a.messageText = msg; a.addButton(withTitle: "OK"); a.runModal()
+    }
+    static func confirm(_ msg: String) -> Bool {
+        let a = NSAlert(); a.messageText = msg
+        a.addButton(withTitle: "OK"); a.addButton(withTitle: "Cancel")
+        return a.runModal() == .alertFirstButtonReturn
+    }
+    static func prompt(_ msg: String, defaultText: String?) -> String? {
+        let a = NSAlert(); a.messageText = msg
+        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        tf.stringValue = defaultText ?? ""
+        a.accessoryView = tf
+        a.addButton(withTitle: "OK"); a.addButton(withTitle: "Cancel")
+        return a.runModal() == .alertFirstButtonReturn ? tf.stringValue : nil
+    }
+}
+
+class PopupDelegate: NSObject, WKUIDelegate, WKNavigationDelegate, NSWindowDelegate {
+    func webView(_ wv: WKWebView, createWebViewWith cfg: WKWebViewConfiguration,
+                 for nav: WKNavigationAction, windowFeatures wf: WKWindowFeatures) -> WKWebView? {
+        if nav.targetFrame == nil, let url = nav.request.url {
+            wv.load(URLRequest(url: url))
         }
         return nil
     }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let title = webView.title, !title.isEmpty {
-            webView.window?.title = title
-        }
+    func webView(_ wv: WKWebView, didFinish nav: WKNavigation!) {
+        if let t = wv.title, !t.isEmpty { wv.window?.title = t }
     }
-
-    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-        completionHandler()
+    func webViewDidClose(_ wv: WKWebView) { wv.window?.close() }
+    func windowWillClose(_ n: Notification) {
+        guard let win = n.object as? NSWindow else { return }
+        DispatchQueue.main.async { activePopups.removeAll { $0.window === win } }
     }
-
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+    func webView(_ wv: WKWebView, decidePolicyFor nav: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) { decisionHandler(.allow) }
+    func webView(_ wv: WKWebView, runJavaScriptAlertPanelWithMessage m: String,
+                 initiatedByFrame f: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        JSDialogs.alert(m); completionHandler()
     }
-
-    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
-                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+    func webView(_ wv: WKWebView, runJavaScriptConfirmPanelWithMessage m: String,
+                 initiatedByFrame f: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(JSDialogs.confirm(m))
+    }
+    func webView(_ wv: WKWebView, runJavaScriptTextInputPanelWithPrompt m: String,
+                 defaultText dt: String?, initiatedByFrame f: WKFrameInfo,
                  completionHandler: @escaping (String?) -> Void) {
-        let alert = NSAlert()
-        alert.messageText = prompt
-        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        tf.stringValue = defaultText ?? ""
-        alert.accessoryView = tf
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        completionHandler(alert.runModal() == .alertFirstButtonReturn ? tf.stringValue : nil)
+        completionHandler(JSDialogs.prompt(m, defaultText: dt))
+    }
+}
+
+func openPopup(config: WKWebViewConfiguration, nav: WKNavigationAction,
+               features: WKWindowFeatures) -> WKWebView {
+    let pw = CGFloat(features.width?.floatValue ?? 700)
+    let ph = CGFloat(features.height?.floatValue ?? 600)
+    let rect = NSRect(x: 0, y: 0, width: max(pw, 400), height: max(ph, 400))
+
+    let win = NSWindow(contentRect: rect,
+                       styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                       backing: .buffered, defer: false)
+    win.center()
+    win.title = "登录"
+    win.isReleasedWhenClosed = false
+
+    let wv = WKWebView(frame: win.contentView!.bounds, configuration: config)
+    wv.autoresizingMask = [.width, .height]
+    wv.allowsBackForwardNavigationGestures = true
+    wv.customUserAgent = chromeUA
+    win.contentView!.addSubview(wv)
+
+    let d = PopupDelegate()
+    wv.uiDelegate = d
+    wv.navigationDelegate = d
+    win.delegate = d
+
+    let popup = Popup(window: win, webView: wv, delegate: d)
+    activePopups.append(popup)
+
+    win.makeKeyAndOrderFront(nil)
+    return wv
+}
+
+class MainDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
+    func webView(_ wv: WKWebView, createWebViewWith cfg: WKWebViewConfiguration,
+                 for nav: WKNavigationAction, windowFeatures wf: WKWindowFeatures) -> WKWebView? {
+        return openPopup(config: cfg, nav: nav, features: wf)
+    }
+    func webView(_ wv: WKWebView, didFinish nav: WKNavigation!) {
+        if let t = wv.title, !t.isEmpty { wv.window?.title = t }
+    }
+    func webView(_ wv: WKWebView, decidePolicyFor nav: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) { decisionHandler(.allow) }
+    func webView(_ wv: WKWebView, runJavaScriptAlertPanelWithMessage m: String,
+                 initiatedByFrame f: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        JSDialogs.alert(m); completionHandler()
+    }
+    func webView(_ wv: WKWebView, runJavaScriptConfirmPanelWithMessage m: String,
+                 initiatedByFrame f: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(JSDialogs.confirm(m))
+    }
+    func webView(_ wv: WKWebView, runJavaScriptTextInputPanelWithPrompt m: String,
+                 defaultText dt: String?, initiatedByFrame f: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        completionHandler(JSDialogs.prompt(m, defaultText: dt))
     }
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var webView: WKWebView!
-    let webDelegate = WebDelegate()
+    let mainDelegate = MainDelegate()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bundle = Bundle.main
@@ -95,12 +166,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let pg = WKWebpagePreferences()
+        pg.allowsContentJavaScript = true
+        config.defaultWebpagePreferences = pg
 
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
         webView.autoresizingMask = [.width, .height]
         webView.allowsBackForwardNavigationGestures = true
-        webView.uiDelegate = webDelegate
-        webView.navigationDelegate = webDelegate
+        webView.uiDelegate = mainDelegate
+        webView.navigationDelegate = mainDelegate
+        webView.customUserAgent = chromeUA
         window.contentView!.addSubview(webView)
 
         if let url = URL(string: urlString) {
@@ -784,6 +860,15 @@ function addApp(n){
   const openBtn=document.createElement('button');
   openBtn.className='app-act';openBtn.textContent='打开';
   openBtn.onclick=()=>api('open',{name:n});
+  const rebuildBtn=document.createElement('button');
+  rebuildBtn.className='app-act';rebuildBtn.textContent='重建';
+  rebuildBtn.onclick=async()=>{
+    rebuildBtn.disabled=true;rebuildBtn.textContent='重建中...';
+    const r=await api('rebuild',{name:n});
+    rebuildBtn.disabled=false;rebuildBtn.textContent='重建';
+    if(r.ok)setStatus('"'+n+'" 重建成功!','ok');
+    else setStatus('重建失败: '+(r.error||''),'err');
+  };
   const delBtn=document.createElement('button');
   delBtn.className='app-act del';delBtn.textContent='删除';
   delBtn.onclick=async()=>{
@@ -792,7 +877,7 @@ function addApp(n){
     if(r.ok)d.remove();
     if(!applist.children.length)applist.innerHTML='<div class="empty">暂无</div>';
   };
-  acts.appendChild(openBtn);acts.appendChild(delBtn);
+  acts.appendChild(openBtn);acts.appendChild(rebuildBtn);acts.appendChild(delBtn);
   d.appendChild(span);d.appendChild(acts);
   applist.appendChild(d);
 }
@@ -884,6 +969,27 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             if app_path.exists():
                 subprocess.Popen(["open", str(app_path)])
             result = {"ok": True}
+
+        elif action == "rebuild":
+            name = body.get("name", "")
+            app_path = APPS_DIR / f"{name}.app"
+            plist_path = app_path / "Contents" / "Info.plist"
+            if plist_path.exists():
+                try:
+                    import plistlib
+                    with open(plist_path, "rb") as f:
+                        pdata = plistlib.load(f)
+                    app_url = pdata.get("WebAppURL", "")
+                    if app_url:
+                        use_swift = has_swiftc() and ensure_template_binary()
+                        create_webapp(app_url, name, use_swift=use_swift)
+                        result = {"ok": True}
+                    else:
+                        result = {"ok": False, "error": "找不到原始 URL"}
+                except Exception as e:
+                    result = {"ok": False, "error": str(e)}
+            else:
+                result = {"ok": False, "error": "应用不存在"}
 
         elif action == "delete":
             name = body.get("name", "")
